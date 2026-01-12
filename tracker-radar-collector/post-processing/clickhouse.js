@@ -1,0 +1,79 @@
+const fs = require('fs').promises;
+const path = require('path');
+const { program } = require('commander');
+const ProgressBar = require('progress');
+const chalk = require('chalk');
+const Clickhouse = require('../reporters/ClickhouseReporter');
+
+program
+    .description(
+        `Import a crawl into clickhouse, or create a row in the crawl table.
+    
+Examples:
+    # import crawl with default crawlId and no metadata
+    clickhouse.js -d /path/to/crawl
+
+    # Create an entry in the crawl table with ID "mycrawl" and import nothing
+    clickhouse.js -c mycrawl --name "This is a crawl" --region US
+    `,
+    )
+    .option('-c, --crawlid <id>', 'Crawl ID')
+    .option('--crawlname <crawlname>', 'Name of the crawl')
+    .option('--region <region>', 'Crawl region code')
+    .option('-d --crawldir <dir>', 'Directory of crawl output to import')
+    .option('--delete', 'Delete data for the given crawlid')
+    .parse(process.argv);
+
+const opts = program.opts();
+
+const ch = new Clickhouse();
+const crawlName = opts.crawlname;
+const crawlRegion = opts.region;
+const crawledPagePath = opts.crawldir;
+
+// Must provide at least one option
+if ((!crawlName && !crawlRegion && !crawledPagePath && !opts.crawlid) || (opts.delete && !opts.crawlid)) {
+    program.outputHelp();
+    process.exit(1);
+}
+
+(async () => {
+    /**
+     * @type {string[]}
+     */
+    let pages = [];
+    if (crawledPagePath) {
+        pages = (await fs.readdir(crawledPagePath)).filter((name) => name.endsWith('.json') && name !== 'metadata.json');
+    }
+    ch.init({ verbose: false, startTime: new Date(), urls: pages.length, logPath: '' });
+    if (opts.crawlid) {
+        ch.crawlId = opts.crawlid;
+    }
+    if (opts.delete) {
+        await ch.deleteCrawlData();
+        return;
+    }
+    await ch.createCrawl(crawlName, crawlRegion);
+    if (crawledPagePath) {
+        const progressBar = new ProgressBar('[:bar] :percent ETA :etas :page', {
+            complete: chalk.green('='),
+            incomplete: ' ',
+            total: pages.length,
+            width: 30,
+        });
+        for (const page of pages) {
+            const contents = await fs.readFile(path.join(crawledPagePath, page), { encoding: 'utf-8' });
+            const data = JSON.parse(contents.toString());
+            if (!data.initialUrl) {
+                progressBar.total -= 1;
+                continue;
+            }
+
+            await ch.processSite(data);
+            progressBar.tick({
+                page,
+            });
+        }
+    }
+    await ch.cleanup();
+})();
